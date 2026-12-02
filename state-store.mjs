@@ -29,6 +29,12 @@ export function createMemoryStateStore({now=Date.now}={}){
   async memoryAppend(t,k,expected,p){const items=memory.get(t+':'+k)||[],last=items.at(-1);if(last?.digest===p.digest)return copy(last);if((last?.revision??0)!==expected)throw Error('Memory revision conflict');const r={...copy(p),key:k,revision:expected+1,created_at:new Date(now()).toISOString()};items.push(r);memory.set(t+':'+k,items);return copy(r);},
   async put(n,k,data,expires){records.set(id(n,k),{data:copy(data),expires});},
   async get(n,k){return copy(live(n,k)?.data);},
+  async rotate(n,oldKey,newKey,data,expires){
+   if(!live(n,oldKey)||live(n,newKey))return false;
+   records.set(id(n,newKey),{data:copy(data),expires});
+   records.delete(id(n,oldKey));
+   return true;
+  },
   async take(n,k){const r=live(n,k);records.delete(id(n,k));return copy(r?.data);},
   async claim(n,k,expected,state){const r=live(n,k);if(!r||r.data.state!==expected)return undefined;r.data.state=state;return copy(r.data);},
   async prune(n){for(const [key,r]of records)if(key.startsWith(n+':')&&r.expires<=now())records.delete(key);},
@@ -100,6 +106,12 @@ export function createPostgresStateStore(pool){
   async put(n,k,data,expires){await query(`INSERT INTO tcog_state(namespace,key_hash,payload,state,expires_at) VALUES($1,$2,$3::jsonb,$4,$5)
    ON CONFLICT(namespace,key_hash) DO UPDATE SET payload=EXCLUDED.payload,state=EXCLUDED.state,expires_at=EXCLUDED.expires_at`,[n,keyOf(n,k),JSON.stringify(data),data.state||'',new Date(expires)]);},
   async get(n,k){return out(await query('SELECT payload,state FROM tcog_state WHERE namespace=$1 AND key_hash=$2 AND expires_at>now()',[n,keyOf(n,k)]));},
+  async rotate(n,oldKey,newKey,data,expires){
+   const result=await query(
+    'UPDATE tcog_state SET key_hash=$3,payload=$4::jsonb,expires_at=$5 WHERE namespace=$1 AND key_hash=$2 AND expires_at>now() RETURNING key_hash',
+    [n,keyOf(n,oldKey),keyOf(n,newKey),JSON.stringify(data),new Date(expires)]);
+   return result.rows.length===1;
+  },
   async take(n,k){return out(await query('DELETE FROM tcog_state WHERE namespace=$1 AND key_hash=$2 AND expires_at>now() RETURNING payload,state',[n,keyOf(n,k)]));},
   async claim(n,k,expected,state){return out(await query('UPDATE tcog_state SET state=$4 WHERE namespace=$1 AND key_hash=$2 AND state=$3 AND expires_at>now() RETURNING payload,state',[n,keyOf(n,k),expected,state]));},
   async prune(n){await query('DELETE FROM tcog_state WHERE namespace=$1 AND expires_at<=now()',[n]);},

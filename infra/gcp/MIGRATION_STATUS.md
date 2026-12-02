@@ -26,6 +26,14 @@ Do not automatically repeat the failed paid pilot; obtain authorization for a
 fresh paid test. agent_status currently reports historical metadata_queue_only
 and zero AI calls as constants; do not treat these as live deployment/usage proof.
 
+## Connector OAuth renewal
+
+The operational connector issues a rotating refresh token at authorization.
+Access tokens retain the 12-hour lifetime. Refresh tokens expire after 30
+days of inactivity or 90 days from authorization, whichever comes first.
+Cloud SQL stores only the refresh token hash and authorization metadata.
+An existing connection must authorize once to receive its first refresh token.
+
 ## Current handoff — authoritative summary
 
 This section supersedes earlier historical steps below.
