@@ -78,8 +78,27 @@ export function createApp(env,upstream=readWfirma,services={}){
  const clientId='asystent-tcog';
  const callbacks=new Set([...(env.OAUTH_REDIRECT_URIS||'https://chatgpt.com/connector_platform/oauth_redirect,https://chat.openai.com/aip/plugin/oauth/callback').split(','),...(env.OAUTH_ADDITIONAL_REDIRECT_URIS||'').split(',')].map(s=>s.trim()).filter(Boolean));
  for(const uri of callbacks){const u=new URL(uri);if(u.protocol!=='https:'||u.username||u.password||u.hash)throw Error('Niepoprawny adres zwrotny OAuth');}
- const codeNamespace='oauth-codes'; let attempts=[];
- const clean=()=>stateStore.prune(codeNamespace);
+ const codeNamespace='oauth-codes', refreshNamespace='oauth-refresh';
+ const accessLifetimeSeconds=12*3600, refreshIdleMs=30*86400000, refreshAbsoluteMs=90*86400000;
+ let attempts=[];
+ async function clean(path){
+  if(path==='/token')await stateStore.prune(refreshNamespace);
+  await stateStore.prune(codeNamespace);
+ }
+ async function issueTokens(grant,previousToken){
+  const issued=Date.now();
+  const refreshToken=random();
+  const expires=Math.min(issued+refreshIdleMs,grant.absoluteExpires);
+  if(previousToken){
+   if(!await stateStore.rotate(refreshNamespace,previousToken,refreshToken,grant,expires))return null;
+  }else{
+   await stateStore.put(refreshNamespace,refreshToken,grant,expires);
+  }
+  return {
+   access_token:sign({aud:audience,scope:grant.scope,exp:issued+accessLifetimeSeconds*1000,sub:config.company,nonce:random()}),
+   refresh_token:refreshToken,token_type:'Bearer',expires_in:accessLifetimeSeconds,scope:grant.scope,
+  };
+ }
  function sign(data){const value=Buffer.from(JSON.stringify(data)).toString('base64url');return value+'.'+createHmac('sha256',env.OAUTH_CLIENT_SECRET).update(value).digest('base64url');}
  function verify(token){try{const [v,s,...rest]=token.split('.');if(rest.length||!v||!s||!equal(s,createHmac('sha256',env.OAUTH_CLIENT_SECRET).update(v).digest('base64url')))return null;const d=JSON.parse(Buffer.from(v,'base64url'));return d.exp>Date.now()&&d.aud===audience&&validScopes(d.scope)&&d.sub===config.company?d:null;}catch{return null;}}
  // Signed login forms survive restarts; a separate cookie still binds the browser.
@@ -97,12 +116,12 @@ export function createApp(env,upstream=readWfirma,services={}){
     res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'});
     return res.end(`<!doctype html><html lang="pl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Asystent TCOG — połączenie</title><h1>Połącz Asystenta TCOG</h1>${notice?'<p>'+esc(notice)+'</p>':''}<p>Zezwalasz ChatGPT na: ${hasScope(q.scope,'ai:generate')?'Płatne generowanie propozycji planów przez OpenAI API po podglądzie i poleceniu; tekst wiadomości, PDF oraz wybrane reguły klienta są przekazywane do OpenAI. Bez wysyłki wiadomości i bez automatycznych zleceń. ':''} ${hasScope(q.scope,'memory:read')?'Odczyt prywatnej historii tras, reguł i wzorów planów. ':''}${hasScope(q.scope,'memory:write')?'Trwały, wersjonowany zapis i wycofywanie poprawek użytkownika oraz zatwierdzonych wzorów w pamięci operacyjnej. ':''} ${hasScope(q.scope,'wfirma:read')?'odczyt danych firmy '+esc(config.company)+' w wFirmie (faktury, wydatki, płatności, kontrahenci). ':''}${hasScope(q.scope,'firetms:read')?'Odczyt operacyjny FireTMS: pojazdy, naczepy, zlecenia i punkty trasy, bez pól finansowych. ':''}${hasScope(q.scope,'ptv:read')?'Obliczanie tras ciężarowych i wyszukiwanie adresów w PTV. Wybrane adresy i parametry trasy będą przekazywane do PTV; zapytania mogą zużywać limit Twojego abonamentu PTV. ':''}${hasScope(q.scope,'gmail:read')?'Odczyt połączenia, etykiet i filtrów Gmail skrzynki TCOG. ':''}${hasScope(q.scope,'gmail:write')?'Tworzenie i zastępowanie filtrów etykiet TCOG po podglądzie. Bez wysyłania i kasowania wiadomości. ':''}${hasScope(q.scope,'dbk:read')?'Odczyt DBK: pojazdy, historyczne lokalizacje, liczniki, paliwo i dane kierowców.':''}</p><p>${hasScope(q.scope,'firetms:write')?'Zapis FireTMS: tworzenie zleceń klienta i transportowych. Edycja zleceń klienta jest zablokowana do weryfikacji zachowania API. Bez obsługi faktur i płatności.':hasScope(q.scope,'memory:write')?'Zezwalasz na zapis historii operacyjnej.':hasScope(q.scope,'gmail:write')?'Zmiany filtrów wymagają podglądu i osobnego wykonania.':'To połączenie nie zmienia danych.'}</p><form method="post" action="/authorize"><input type="hidden" name="ticket" value="${ticket}"><label>Hasło integracji (ADMIN_PASSWORD, nie hasło wFirmy): <input type="password" name="password" required autocomplete="current-password"></label><button type="submit">${(hasScope(q.scope,'firetms:write')||hasScope(q.scope,'gmail:write')||hasScope(q.scope,'memory:write')||hasScope(q.scope,'ai:generate'))?'Zezwól na odczyt i zapis':'Zezwól na odczyt'}</button></form><p>Możesz anulować, zamykając okno.</p></html>`);
  }
- const metadata={issuer:origin,authorization_endpoint:origin+'/authorize',token_endpoint:origin+'/token',response_types_supported:['code'],grant_types_supported:['authorization_code'],token_endpoint_auth_methods_supported:['client_secret_post','client_secret_basic'],code_challenge_methods_supported:['S256'],scopes_supported:[scope,'dbk:read','firetms:read','firetms:write','ptv:read','gmail:read','gmail:write','memory:read','memory:write','ai:generate']};
+ const metadata={issuer:origin,authorization_endpoint:origin+'/authorize',token_endpoint:origin+'/token',response_types_supported:['code'],grant_types_supported:['authorization_code','refresh_token'],token_endpoint_auth_methods_supported:['client_secret_post','client_secret_basic'],code_challenge_methods_supported:['S256'],scopes_supported:[scope,'dbk:read','firetms:read','firetms:write','ptv:read','gmail:read','gmail:write','memory:read','memory:write','ai:generate']};
  const appServer=http.createServer(async(req,res)=>{
   res.setHeader('Cache-Control','no-store');res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Referrer-Policy','same-origin');res.setHeader('X-Frame-Options','DENY');
   res.setHeader('Content-Security-Policy',`default-src 'none'; form-action 'self' ${[...new Set([...callbacks].map(uri=>new URL(uri).origin))].join(' ')}; frame-ancestors 'none'; base-uri 'none'`);
   try{
-   await clean();const url=new URL(req.url,origin),path=url.pathname;
+   const url=new URL(req.url,origin),path=url.pathname;await clean(path);
    if(path==='/ai/setup')return await modelSetup.handle(req,res,url);
    if(path.startsWith('/google/'))return await gmailOAuth.handle(req,res,url);
    if(req.headers.origin&&![origin,'https://chatgpt.com','https://chat.openai.com'].includes(req.headers.origin))return json(res,403,{error:'origin_not_allowed'});
@@ -151,10 +170,21 @@ export function createApp(env,upstream=readWfirma,services={}){
     let id=q.client_id,secret=q.client_secret;
     if(req.headers.authorization?.startsWith('Basic ')){const b=Buffer.from(req.headers.authorization.slice(6),'base64').toString();const at=b.indexOf(':');id=decodeURIComponent(b.slice(0,at));secret=decodeURIComponent(b.slice(at+1));}
     if(id!==clientId||!equal(secret||'',env.OAUTH_CLIENT_SECRET))return json(res,401,{error:'invalid_client'});
+    if(q.grant_type==='refresh_token'){
+     if(!/^[A-Za-z0-9_-]{43}$/.test(q.refresh_token||'')||(q.resource&&q.resource!==audience))return json(res,400,{error:'invalid_grant'});
+     const grant=await stateStore.get(refreshNamespace,q.refresh_token);
+     if(!grant||grant.clientId!==id||grant.company!==config.company||grant.audience!==audience||grant.absoluteExpires<=Date.now()||!validScopes(grant.scope))return json(res,400,{error:'invalid_grant'});
+     const granted=new Set(grant.scope.split(' '));
+     if(q.scope!==undefined&&(!validScopes(q.scope)||!q.scope.split(' ').every(s=>granted.has(s))))return json(res,400,{error:'invalid_scope'});
+     const tokens=await issueTokens({...grant,scope:q.scope??grant.scope},q.refresh_token);
+     return tokens?json(res,200,tokens):json(res,400,{error:'invalid_grant'});
+    }
+    if(q.grant_type!=='authorization_code')return json(res,400,{error:'unsupported_grant_type'});
+    if(!/^[A-Za-z0-9_-]{43}$/.test(q.code||''))return json(res,400,{error:'invalid_grant'});
     const flow=await stateStore.get(codeNamespace,q.code);
-    if(q.grant_type!=='authorization_code'||!flow||flow.client_id!==id||q.redirect_uri!==flow.redirect_uri||!/^[A-Za-z0-9._~-]{43,128}$/.test(q.code_verifier||'')||!equal(hash(q.code_verifier).toString('base64url'),flow.code_challenge)||(q.resource&&q.resource!==audience))return json(res,400,{error:'invalid_grant'});
+    if(!flow||flow.client_id!==id||q.redirect_uri!==flow.redirect_uri||!/^[A-Za-z0-9._~-]{43,128}$/.test(q.code_verifier||'')||!equal(hash(q.code_verifier).toString('base64url'),flow.code_challenge)||(q.resource&&q.resource!==audience))return json(res,400,{error:'invalid_grant'});
     if(!await stateStore.take(codeNamespace,q.code))return json(res,400,{error:'invalid_grant'});
-    return json(res,200,{access_token:sign({aud:audience,scope:flow.scope||scope,exp:Date.now()+12*3600000,sub:config.company,nonce:random()}),token_type:'Bearer',expires_in:43200,scope:flow.scope||scope});
+    return json(res,200,await issueTokens({clientId:id,company:config.company,audience,scope:flow.scope||scope,absoluteExpires:Date.now()+refreshAbsoluteMs}));
    }
    if(path==='/mcp'){
     const token=req.headers.authorization?.startsWith('Bearer ')?req.headers.authorization.slice(7):'';

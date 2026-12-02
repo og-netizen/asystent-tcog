@@ -12,7 +12,7 @@ test('OAuth, PKCE, token replay, read-only routing and input validation',async()
  try{
   assert.equal((await req('/mcp',{method:'POST',body:'{}'})).status,401);
   assert.equal((await req('/health',{headers:{Origin:'https://evil.example'}})).status,403);
-  const meta=await(await req('/.well-known/oauth-authorization-server')).json();assert.ok(meta.code_challenge_methods_supported.includes('S256'));
+  const meta=await(await req('/.well-known/oauth-authorization-server')).json();assert.ok(meta.code_challenge_methods_supported.includes('S256'));assert.ok(meta.grant_types_supported.includes('refresh_token'));
   const verifier='v'.repeat(64),challenge=createHash('sha256').update(verifier).digest('base64url');
   const params=new URLSearchParams({client_id:'asystent-tcog',redirect_uri:'https://chatgpt.com/connector_platform/oauth_redirect',response_type:'code',scope:'wfirma:read',code_challenge:challenge,code_challenge_method:'S256',state:'abc'});
   const bad=new URLSearchParams(params);bad.set('redirect_uri','https://evil.example');assert.equal((await req('/authorize?'+bad)).status,400);
@@ -23,8 +23,21 @@ test('OAuth, PKCE, token replay, read-only routing and input validation',async()
   const back=new URL(auth.headers.get('location'));assert.equal(back.searchParams.get('state'),'abc');
   const tokenParams={grant_type:'authorization_code',client_id:'asystent-tcog',client_secret:env.OAUTH_CLIENT_SECRET,redirect_uri:params.get('redirect_uri'),code:back.searchParams.get('code'),code_verifier:verifier};
   assert.equal((await req('/token',{method:'POST',body:new URLSearchParams({...tokenParams,code_verifier:'bad'})})).status,400);
-  const tokenResponse=await req('/token',{method:'POST',body:new URLSearchParams(tokenParams)});assert.equal(tokenResponse.status,200);const {access_token:token}=await tokenResponse.json();
+  const tokenResponse=await req('/token',{method:'POST',body:new URLSearchParams(tokenParams)});assert.equal(tokenResponse.status,200);const {access_token:token,refresh_token:refreshToken}=await tokenResponse.json();
   assert.equal((await req('/token',{method:'POST',body:new URLSearchParams(tokenParams)})).status,400);
+  assert.match(refreshToken,/^[A-Za-z0-9_-]{43}$/);
+  const refreshParams={grant_type:'refresh_token',client_id:'asystent-tcog',client_secret:env.OAUTH_CLIENT_SECRET,refresh_token:refreshToken};
+  const refresh=async extra=>req('/token',{method:'POST',body:new URLSearchParams({...refreshParams,...extra})});
+  assert.equal((await refresh({client_secret:'invalid'})).status,401);
+  assert.equal((await (await refresh({scope:'firetms:write'})).json()).error,'invalid_scope');
+  assert.equal((await refresh({resource:'https://example.test/mcp'})).status,400);
+  const race=await Promise.all([refresh({}),refresh({})]);
+  assert.deepEqual(race.map(r=>r.status).sort(),[200,400]);
+  const rotated=await race.find(r=>r.status===200).json();
+  assert.equal(rotated.scope,'wfirma:read');
+  assert.notEqual(rotated.refresh_token,refreshToken);
+  assert.equal((await refresh({})).status,400);
+  assert.equal((await refresh({refresh_token:rotated.refresh_token})).status,200);
   const rpc=async(method,params)=>{const r=await req('/mcp',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})});assert.equal(r.status,200);return r.json();};
   assert.equal((await rpc('initialize',{})).result.protocolVersion,'2025-03-26');
   const listing=await rpc('tools/list');assert.equal(listing.result.tools.length,3);assert.ok(listing.result.tools.every(t=>t.annotations.readOnlyHint));

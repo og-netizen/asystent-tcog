@@ -12,6 +12,14 @@ test('PostgreSQL receipts survive client restart; atomic consume and claim allow
  const second=createPostgresStateStore(pool);
  assert.equal((await second.get('codes','raw-secret-code')).scope,'gmail:read');
  const taken=await Promise.all([first.take('codes','raw-secret-code'),second.take('codes','raw-secret-code')]);assert.equal(taken.filter(Boolean).length,1);
+ await first.put('refresh','old',{scope:'gmail:read'},expires);
+ const rotations=await Promise.all([
+  first.rotate('refresh','old','new-1',{scope:'gmail:read'},expires),
+  second.rotate('refresh','old','new-2',{scope:'gmail:read'},expires),
+ ]);
+ assert.equal(rotations.filter(Boolean).length,1);
+ assert.equal(await first.get('refresh','old'),undefined);
+ assert.equal((await second.get('refresh',rotations[0]?'new-1':'new-2')).scope,'gmail:read');
  await first.put('writes','raw-review-token',{state:'prepared',data:{ref:'TRIP-1'}},expires);
  const claimed=await Promise.all([first.claim('writes','raw-review-token','prepared','checking'),second.claim('writes','raw-review-token','prepared','checking')]);assert.equal(claimed.filter(Boolean).length,1);
  assert.equal((await second.get('writes','raw-review-token')).state,'checking');
